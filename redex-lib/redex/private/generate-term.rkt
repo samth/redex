@@ -1,5 +1,5 @@
 #lang racket/base
-(require "rg.rkt" 
+(require "rg.rkt"
          "jdg-gen.rkt"
          "error.rkt"
          "enum.rkt"
@@ -10,6 +10,8 @@
          "judgment-form.rkt"
          "search.rkt"
          "pat-unify.rkt"
+         "aufheben-gen.rkt"
+         aufheben/runner
          racket/contract
          racket/match
          racket/pretty
@@ -90,12 +92,14 @@
   (set '#:source '#:retries))
 
 (define-syntax (redex-check stx)
-  (define valid-kws 
+  (define valid-kws
     (list* '#:satisfying
            '#:ad-hoc
            '#:enum
            '#:uniform-at-random
            '#:in-order
+           '#:aufheben
+           '#:suppress-health-check
            (map car (list attempts-keyword
                           source-keyword
                           retries-keyword
@@ -114,6 +118,33 @@
          (set-add kws maybe-kw)]
         [else kws])))
   (define bad-kws (set-intersect used-kws satisfying-disallowed-kws))
+  (define aufheben? (set-member? used-kws '#:aufheben))
+  (when aufheben?
+    (define incompat-strategies
+      (set '#:ad-hoc '#:enum '#:uniform-at-random '#:in-order))
+    (define conflicts (set-intersect used-kws incompat-strategies))
+    (unless (set-empty? conflicts)
+      (raise-syntax-error
+       'redex-check
+       (format "#:aufheben cannot be combined with ~s"
+               (car (set->list conflicts)))
+       stx))
+    (when (set-member? used-kws '#:attempt-size)
+      (raise-syntax-error
+       'redex-check
+       "#:attempt-size is not supported with #:aufheben" stx))
+    (when (set-member? used-kws '#:keep-going?)
+      (raise-syntax-error
+       'redex-check
+       "#:keep-going? is not supported with #:aufheben" stx))
+    (when (set-member? used-kws '#:source)
+      (raise-syntax-error
+       'redex-check
+       "#:source is not supported with #:aufheben" stx))
+    (when (set-member? used-kws '#:satisfying)
+      (raise-syntax-error
+       'redex-check
+       "#:satisfying with #:aufheben is not yet supported" stx)))
   (syntax-case stx (=)
     [(form lang #:satisfying (mf-id . args) = res property . kw-args)
      (begin
@@ -133,15 +164,17 @@
     [(form lang #:satisfying . rest)
      (raise-syntax-error 'redex-check "#:satisfying expected judgment form or metafunction syntax followed by a property" stx #'rest)]
     [(form lang pat #:enum biggest-e property . kw-args)
-     (redex-check/pat stx #'form #'lang #'pat #'property #'biggest-e #f #f #f #'kw-args)]
+     (redex-check/pat stx #'form #'lang #'pat #'property #'biggest-e #f #f #f #f #'kw-args)]
     [(form lang pat #:uniform-at-random p-value property . kw-args)
-     (redex-check/pat stx #'form #'lang #'pat #'property #f #'p-value #f #f #'kw-args)]
+     (redex-check/pat stx #'form #'lang #'pat #'property #f #'p-value #f #f #f #'kw-args)]
     [(form lang pat #:in-order property . kw-args)
-     (redex-check/pat stx #'form #'lang #'pat #'property #f #f #t #f #'kw-args)]
+     (redex-check/pat stx #'form #'lang #'pat #'property #f #f #t #f #f #'kw-args)]
     [(form lang pat #:ad-hoc property . kw-args)
-     (redex-check/pat stx #'form #'lang #'pat #'property #f #f #f #t #'kw-args)]
+     (redex-check/pat stx #'form #'lang #'pat #'property #f #f #f #t #f #'kw-args)]
+    [(form lang pat #:aufheben property . kw-args)
+     (redex-check/pat stx #'form #'lang #'pat #'property #f #f #f #f #t #'kw-args)]
     [(form lang pat property . kw-args)
-     (redex-check/pat stx #'form #'lang #'pat #'property #f #f #f #f #'kw-args)]))
+     (redex-check/pat stx #'form #'lang #'pat #'property #f #f #f #f #f #'kw-args)]))
 
 (define-struct gen-fail ())
 
@@ -226,8 +259,9 @@
                          property #,attempts-stx 0 (and #,print?-stx show) #,fix-stx term-match
                          #,keep-going-stx)))))))
 
-(define-for-syntax (redex-check/pat orig-stx form lang pat property 
+(define-for-syntax (redex-check/pat orig-stx form lang pat property
                                     enum-bound-e enum-p-value in-order? ad-hoc?
+                                    aufheben?
                                     kw-args)
   (with-syntax ([(syncheck-exp pattern (name ...) (name/ellipses ...))
                  (rewrite-side-conditions/check-errs 
@@ -305,6 +339,15 @@
                        #,(term-generator lang #'pattern 'redex-check)
                        property att ret (and print? show) fix (and fix term-match)
                        keep-going?)]
+                   [aufheben?
+                    #`(check-one/aufheben
+                       #,lang `pattern
+                       property
+                       #:attempts att
+                       #:source #f
+                       #:show (and print? show)
+                       #:term-fix fix
+                       #:term-match term-match)]
                    [else
                     #`(check-one
                        (default-generator #,lang `pattern att)
@@ -405,6 +448,89 @@
 
 (define (format-attempts a)
   (format "~a attempt~a" a (if (= 1 a) "" "s")))
+
+;; ------------------------------------------------------------
+;; Aufheben-backed driver
+;;
+;; Replaces `check-one` for calls with `#:aufheben`.  Delegates value
+;; generation to redex's existing pattern walker from rg.rkt, with
+;; `generation-decisions` parameterized to `aufheben-decisions@` so
+;; every random choice becomes an `aufheben-draw`.  Aufheben's runner
+;; then drives the attempt loop and shrinks failures through
+;; Hypothesis's choice-sequence shrinker.
+;;
+;; Reporting mirrors `check-one`: `pretty-write` the (shrunk) term to
+;; `current-error-port` and raise `exn:fail:redex:test`.  No rackunit.
+
+(define aufheben-size-budget 5)
+
+(define (check-one/aufheben lang pattern property
+                            #:attempts attempts
+                            #:source source
+                            #:show show
+                            #:term-fix term-fix
+                            #:term-match term-match
+                            #:suppress-health-check [suppress-hc '()])
+  (define compiled
+    (parameterize ([generation-decisions aufheben-decisions@])
+      ((compile lang 'redex-check-aufheben) pattern)))
+  (define outer-gen
+    (make-compound-generator
+     (lambda ()
+       (define-values (raw-term _bindings)
+         (compiled aufheben-size-budget 1 default-retries))
+       (if term-fix (term-fix raw-term) raw-term))))
+  (define (test-fn)
+    (define term (aufheben-draw outer-gen "term"))
+    (define match-result (and term-match (term-match term)))
+    (cond
+      [(and term-match (give-up-match-result? match-result))
+       (aufheben-assume #f)]
+      [else
+       (define bindings
+         (and match-result
+              (not (give-up-match-result? match-result))
+              (make-bindings
+               (match-bindings (pick-from-list match-result)))))
+       (define ok?
+         (match property
+           [(term-prop pred) (pred term)]
+           [(bind-prop pred)
+            (if bindings
+                (pred bindings)
+                (error 'redex-check
+                       "internal: bind-prop needs bindings"))]))
+       (unless ok?
+         (error 'redex-check "property failed on ~v" term))]))
+  (define settings
+    (make-aufheben-settings
+     #:test-cases attempts
+     #:suppress-health-check suppress-hc))
+  (define result (run-aufheben-test test-fn #:settings settings))
+  (cond
+    [(hash-ref result "passed")
+     (when show
+       (show #f
+             (format "no counterexamples in ~a\n"
+                     (format-attempts attempts))))
+     #t]
+    [else
+     (define draws (hash-ref result "draws" '()))
+     (define term-pair (assoc "term" draws))
+     (define term (if term-pair (cdr term-pair) 'unknown))
+     (define err-msg (hash-ref result "error-message" "property failed"))
+     (when show
+       (show #t
+             (format "counterexample found after shrinking~a:\n"
+                     (if source (format " with ~a" source) "")))
+       (pretty-write term (current-error-port)))
+     (raise (make-exn:fail:redex:test
+             (format "counterexample found~a:\n~a"
+                     (if source (format " with ~a" source) "")
+                     err-msg)
+             (current-continuation-marks)
+             source
+             term))]))
 
 (define (check-one generator property attempts retries show term-fix term-match keep-going?)
   (define-values (c actual-attempts)

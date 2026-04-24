@@ -13,7 +13,8 @@
                "profile-lib"
                "typed-racket-lib"
                "testing-util-lib"
-               "2d-lib"))
+               "2d-lib"
+               "aufheben-lib"))
 (define build-deps '("rackunit-lib"))
 
 (define pkg-desc "implementation (no documentation) part of \"redex\"")
