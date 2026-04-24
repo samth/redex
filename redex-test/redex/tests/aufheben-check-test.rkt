@@ -69,6 +69,43 @@
     (eval '(redex-check L e #:ad-hoc #:aufheben #t))
     (error 'test-7 "expected syntax error combining strategies")))
 
+;; ---------- #:satisfying + #:aufheben ----------
+
+(define-language J
+  (n ::= natural)
+  (p ::= (pair n n)))
+
+(define-judgment-form J
+  #:mode (valid I)
+  #:contract (valid p)
+  [--------------- "pairs"
+   (valid (pair n_1 n_2))])
+
+(define (test-8:satisfying-passes)
+  (define result
+    (redex-check J #:satisfying (valid p) #:aufheben #t #:attempts 10))
+  (unless (eq? result #t)
+    (error 'test-8 "expected #t from passing satisfying property, got ~v"
+           result)))
+
+(define (test-9:satisfying-shrinks)
+  (define found
+    (with-handlers ([exn:fail:redex:test?
+                     (lambda (e) (exn:fail:redex:test-term e))])
+      (redex-check J #:satisfying (valid p) #:aufheben #f #:attempts 30)
+      (error 'test-9 "expected failure, but property passed")))
+  ;; The shrunk counterexample should be a valid judgment application
+  ;; on the smallest representable pair.
+  (unless (and (pair? found)
+               (eq? (car found) 'valid)
+               (pair? (cadr found))
+               (eq? (car (cadr found)) 'pair))
+    (error 'test-9 "expected (valid (pair _ _)), got ~v" found))
+  (define p (cadr found))
+  (define ns (cdr p))
+  (unless (and (= 2 (length ns)) (andmap (lambda (n) (and (number? n) (<= 0 n 2))) ns))
+    (error 'test-9 "expected small numbers in shrunk pair, got ~v" p)))
+
 ;; ---------- Run ----------
 
 (define (run-all)
@@ -86,6 +123,10 @@
   (test-6:keep-going-rejected)
   (displayln "test 7: #:ad-hoc conflict rejected")
   (test-7:ad-hoc-conflict)
+  (displayln "test 8: #:satisfying passes")
+  (test-8:satisfying-passes)
+  (displayln "test 9: #:satisfying shrinks to minimal witness")
+  (test-9:satisfying-shrinks)
   (displayln "all aufheben-check tests passed"))
 
 (run-all)
