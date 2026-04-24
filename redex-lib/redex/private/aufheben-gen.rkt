@@ -28,8 +28,22 @@
 ;; aufheben primitive generator.  The bytes consumed by these draws
 ;; become part of the choice sequence Hypothesis shrinks.
 
+;; Redex variables: lowercase-letter-prefix plus arbitrary-string
+;; suffix, so ordinary names like `a`, `xyz`, `a1b` are common and
+;; shrinking minimizes to a single lowercase letter such as `a`.  We
+;; don't use aufheben's general `gen:symbol` directly because its
+;; second branch (arbitrary strings, including empty) wins the
+;; shrinker tie-break and produces ugly `|...|`-escaped values.
+(define alpha-letter-gen
+  (gen:regex "[a-z]" #:fullmatch #t))
+
+(define nice-variable-gen
+  (gen:map
+   (gen:tuple alpha-letter-gen (gen:string #:max-size 11))
+   (lambda (p) (string->symbol (string-append (car p) (cadr p))))))
+
 (define (aufheben-pick-variable _lits _attempt)
-  (aufheben-draw (gen:symbol #:min-size 1 #:max-size 12)))
+  (aufheben-draw nice-variable-gen))
 
 (define (aufheben-pick-string _lits _attempt)
   (aufheben-draw (gen:string #:max-size 15)))
