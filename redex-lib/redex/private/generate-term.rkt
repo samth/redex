@@ -11,6 +11,7 @@
          "search.rkt"
          "pat-unify.rkt"
          "aufheben-gen.rkt"
+         "aufheben-rule-gen.rkt"
          aufheben/runner
          racket/contract
          racket/match
@@ -583,74 +584,43 @@
 ;; ------------------------------------------------------------
 ;; Aufheben-backed driver for `#:satisfying`
 ;;
-;; Redex's judgment-form and metafunction generation live in
-;; search.rkt, which does its own random choices (rule ordering, fail
-;; ordering, coin flips) directly against Racket's `random`.  For the
-;; `#:aufheben` path we parameterize `current-redex-random` (added by
-;; this patch) to a source that calls `aufheben-draw`, so every
-;; random decision search.rkt makes becomes an entry in the choice
-;; sequence Hypothesis shrinks.  Shrinking the sequence therefore
-;; simplifies the derivation: earlier clauses tried first, fewer
-;; backtracks, smaller leaves.
+;; Walks the judgment form's compiled clauses directly via
+;; `jf->aufheben-generator` from aufheben-rule-gen.rkt.  Every
+;; rule-application decision is one `aufheben-draw` of a rule index;
+;; premises are recursive draws.  Hypothesis's shrinker therefore
+;; simplifies the derivation tree itself rather than the order in
+;; which redex tried to back-track.
 
-(define (aufheben-redex-random . args)
-  (cond
-    [(null? args)
-     ;; `(random)` → real in [0, 1).  Draw a large-ish integer and
-     ;; normalize, so the choice sequence is discrete and shrinkable.
-     (define N 1000000)
-     (/ (aufheben-draw (gen:integer-in 0 (sub1 N))) 1.0 N)]
-    [else
-     (define n (car args))
-     (cond
-       [(and (exact-integer? n) (positive? n))
-        (aufheben-draw (gen:integer-in 0 (sub1 n)))]
-       [else (error 'aufheben-redex-random "unexpected argument: ~v" n)])]))
-
-(define (run-judgment-search lang mk-clauses pat-quoted jf-id size)
-  (parameterize ([current-redex-random aufheben-redex-random])
-    (define gen (search/next (mk-clauses) pat-quoted size lang))
-    (define res (gen))
-    (cond
-      [(not-failed? res)
-       (define exp (pat->term lang (p*e-p res) (p*e-e res)))
-       (and (not-failed? exp) (cons jf-id exp))]
-      [else #f])))
-
-(define (run-mf-search lang fn metafunc-proc lhs-pat rhs-pat size)
-  (parameterize ([current-redex-random aufheben-redex-random])
-    (define gen (search/next ((metafunc-proc-gen-clauses metafunc-proc))
-                             `(list ,lhs-pat ,rhs-pat)
-                             size
-                             lang))
-    (define res (gen))
-    (cond
-      [(not-failed? res)
-       (match res
-         [(p*e lhs+rhs env)
-          (define lhs+rhs-term (pat->term lang lhs+rhs env))
-          (and (not-failed? lhs+rhs-term)
-               (match lhs+rhs-term
-                 [(list lhs-term rhs-term)
-                  `((,fn ,@lhs-term) = ,rhs-term)]))])]
-      [else #f])))
-
-(define (check-one/aufheben-mf lang fn metafunc-proc lhs-pat-quoted rhs-pat-quoted property
-                               #:attempts attempts
-                               #:source source
-                               #:show show
-                               #:term-fix term-fix
-                               #:term-match term-match
-                               #:suppress-health-check [suppress-hc '()])
+(define (run-aufheben-jf-test lang jf-id witness-gen property attempts
+                              source show term-fix term-match suppress-hc)
+  ;; Wrap the generator's output as `(cons jf-id exp)`, matching the
+  ;; shape `make-jf-gen/proc` produces, so term-match (built from
+  ;; `(redex-match lang args (cdr generated))`) sees the right value.
   (define outer-gen
     (make-compound-generator
      (lambda ()
-       (define raw
-         (run-mf-search lang fn metafunc-proc lhs-pat-quoted rhs-pat-quoted
-                        aufheben-size-budget))
-       (cond
-         [raw (if term-fix (term-fix raw) raw)]
-         [else (aufheben-assume #f) #f]))))
+       (define exp (aufheben-draw witness-gen))
+       (define raw (cons jf-id exp))
+       (if term-fix (term-fix raw) raw))))
+  (run-aufheben-property-test outer-gen property attempts
+                              source show term-match suppress-hc))
+
+(define (run-aufheben-mf-test lang witness-gen property attempts
+                              source show term-fix term-match suppress-hc)
+  (define outer-gen
+    (make-compound-generator
+     (lambda ()
+       (define raw (aufheben-draw witness-gen))
+       (if term-fix (term-fix raw) raw))))
+  (run-aufheben-property-test outer-gen property attempts
+                              source show term-match suppress-hc))
+
+;; Shared "run a property under aufheben's runner, report in redex's
+;; style" helper.  Identical for jf and mf and the plain-pattern path
+;; just inlines it; we factor here so the two #:satisfying drivers
+;; share the reporting/match logic.
+(define (run-aufheben-property-test outer-gen property attempts
+                                    source show term-match suppress-hc)
   (define (test-fn)
     (define generated (aufheben-draw outer-gen "term"))
     (define match-result (and term-match (term-match generated)))
@@ -710,71 +680,25 @@
                                #:term-fix term-fix
                                #:term-match term-match
                                #:suppress-health-check [suppress-hc '()])
-  (define outer-gen
-    (make-compound-generator
-     (lambda ()
-       (define raw
-         (run-judgment-search lang mk-clauses pat-quoted jf-id
-                              aufheben-size-budget))
-       (cond
-         [raw (if term-fix (term-fix raw) raw)]
-         [else
-          ;; Search failed to find a witness for this choice sequence;
-          ;; drop this test case so the runner moves on.
-          (aufheben-assume #f)
-          ;; aufheben-assume raises; control does not return here.
-          #f]))))
-  (define (test-fn)
-    (define generated (aufheben-draw outer-gen "term"))
-    (define match-result (and term-match (term-match generated)))
-    (cond
-      [(and term-match (give-up-match-result? match-result))
-       (aufheben-assume #f)]
-      [else
-       (define bindings
-         (and match-result
-              (not (give-up-match-result? match-result))
-              (make-bindings
-               (match-bindings (pick-from-list match-result)))))
-       (define ok?
-         (match property
-           [(term-prop pred) (pred generated)]
-           [(bind-prop pred)
-            (if bindings
-                (pred bindings)
-                (error 'redex-check
-                       "internal: bind-prop needs bindings"))]))
-       (unless ok?
-         (error 'redex-check "property failed on ~v" generated))]))
-  (define settings
-    (make-aufheben-settings
-     #:test-cases attempts
-     #:suppress-health-check suppress-hc))
-  (define result (run-aufheben-test test-fn #:settings settings))
-  (cond
-    [(hash-ref result "passed")
-     (when show
-       (show #f
-             (format "no counterexamples in ~a\n"
-                     (format-attempts attempts))))
-     #t]
-    [else
-     (define draws (hash-ref result "draws" '()))
-     (define term-pair (assoc "term" draws))
-     (define term (if term-pair (cdr term-pair) 'unknown))
-     (define err-msg (hash-ref result "error-message" "property failed"))
-     (when show
-       (show #t
-             (format "counterexample found after shrinking~a:\n"
-                     (if source (format " with ~a" source) "")))
-       (pretty-write term (current-error-port)))
-     (raise (make-exn:fail:redex:test
-             (format "counterexample found~a:\n~a"
-                     (if source (format " with ~a" source) "")
-                     err-msg)
-             (current-continuation-marks)
-             source
-             term))]))
+  (define clauses (mk-clauses))
+  (define witness-gen
+    (jf->aufheben-generator lang clauses pat-quoted aufheben-rule-budget))
+  (run-aufheben-jf-test lang jf-id witness-gen property attempts
+                        source show term-fix term-match suppress-hc))
+
+(define (check-one/aufheben-mf lang fn metafunc-proc lhs-pat-quoted rhs-pat-quoted property
+                               #:attempts attempts
+                               #:source source
+                               #:show show
+                               #:term-fix term-fix
+                               #:term-match term-match
+                               #:suppress-health-check [suppress-hc '()])
+  (define witness-gen
+    (mf->aufheben-generator lang fn metafunc-proc
+                            lhs-pat-quoted rhs-pat-quoted
+                            aufheben-rule-budget))
+  (run-aufheben-mf-test lang witness-gen property attempts
+                        source show term-fix term-match suppress-hc))
 
 (define (check-one generator property attempts retries show term-fix term-match keep-going?)
   (define-values (c actual-attempts)

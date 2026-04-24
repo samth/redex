@@ -28,14 +28,10 @@
          gen-state
          depth-dependent-order?
 
-         ;; Random-source override for alternative backends (e.g. the
-         ;; `#:aufheben` strategy).  When #f, random choices are drawn
-         ;; from Racket's `random` / `racket/list`'s `shuffle`.  When
-         ;; set to a procedure matching Racket's `random` signature
-         ;; ((random) → [0,1) real; (random n) → [0,n) integer), all
-         ;; choices in this module consult it instead, including
-         ;; clause-ordering shuffles.
-         current-redex-random)
+         ;; Internal helpers exported for the rule-driven `#:aufheben`
+         ;; generator.  No behavioral change: just visibility.
+         do-unification
+         fresh-clause-vars)
 
 ;; clause : head-pat eq/dqs (listof prem)
 (define-struct clause (head-pat eq/dqs prems lang name) #:transparent)
@@ -58,33 +54,6 @@
   #:transparent)
 
 (define depth-dependent-order? (make-parameter 'random))
-
-(define current-redex-random (make-parameter #f))
-
-(define (redex-random . args)
-  (define override (current-redex-random))
-  (if override
-      (apply override args)
-      (apply random args)))
-
-(define (redex-shuffle lst)
-  (cond
-    [(current-redex-random)
-     ;; Fisher-Yates via the parameterized random source so shuffles
-     ;; are driven by the same choice stream as the coarser random
-     ;; decisions.  Needed so overriding the parameter actually
-     ;; governs clause ordering, not just the top-level coin flips.
-     (define v (list->vector lst))
-     (define n (vector-length v))
-     (let loop ([i (sub1 n)])
-       (when (> i 0)
-         (define j (redex-random (add1 i)))
-         (define tmp (vector-ref v i))
-         (vector-set! v i (vector-ref v j))
-         (vector-set! v j tmp)
-         (loop (sub1 i))))
-     (vector->list v)]
-    [else (shuffle lst)]))
 
 (define-struct gen-trace (tr-loc clause input state bound env) #:prefab)
 
@@ -109,7 +78,7 @@
 
 (define (search/next clauses input bound lang)
   (parameterize ([depth-dependent-order? (if (equal? (depth-dependent-order?) 'random)
-                                             (> 0.5 (redex-random))
+                                             (> 0.5 (random))
                                              (depth-dependent-order?))])
     (define name-nums 0)
     (define fresh-pat (parameterize ([unique-name-nums 0])
@@ -153,7 +122,7 @@
   (define len (length fs))
   (cond
     [(len . > . 0)
-     (define-values (ls rs) (split-at fs (redex-random len)))
+     (define-values (ls rs) (split-at fs (random len)))
      (append rs ls)]
     [else fs]))
 
@@ -213,18 +182,9 @@
                      (cons (fail-cont env failure-fringe bound) fail))])]))
 
 (define (shuffle-clauses cs depth bound)
-  (cond
-    [(current-redex-random)
-     ;; When an external random source is driving, fall back to a
-     ;; uniform random shuffle (same random source) rather than the
-     ;; binomial depth-dependent permutation, since the latter uses
-     ;; `math/distributions` which consults
-     ;; `current-pseudo-random-generator` directly and cannot be
-     ;; redirected by this parameter.
-     (redex-shuffle cs)]
-    [(depth-dependent-order?)
-     (shuffle/binomial cs depth bound)]
-    [else (shuffle cs)]))
+  (if (depth-dependent-order?)
+      (shuffle/binomial cs depth bound)
+      (shuffle cs)))
 
 (define (shuffle/binomial clauses depth bound)
   (random-order clauses depth (+ depth bound) 
