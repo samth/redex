@@ -140,17 +140,28 @@
     (when (set-member? used-kws '#:source)
       (raise-syntax-error
        'redex-check
-       "#:source is not supported with #:aufheben" stx))
-    (when (set-member? used-kws '#:satisfying)
-      (raise-syntax-error
-       'redex-check
-       "#:satisfying with #:aufheben is not yet supported" stx)))
+       "#:source is not supported with #:aufheben" stx)))
   (syntax-case stx (=)
+    [(form lang #:satisfying (mf-id . args) = res #:aufheben property . kw-args)
+     (begin
+       (unless (set-empty? bad-kws)
+         (raise-syntax-error 'redex-check (format "~s cannot be used with #:satisfying" (car (set->list bad-kws))) stx))
+       (redex-check/mf stx #'form #'lang #'mf-id #'args #'res #'property #t #'kw-args))]
     [(form lang #:satisfying (mf-id . args) = res property . kw-args)
      (begin
        (unless (set-empty? bad-kws)
          (raise-syntax-error 'redex-check (format "~s cannot be used with #:satisfying" (car (set->list bad-kws))) stx))
-       (redex-check/mf stx #'form #'lang #'mf-id #'args #'res #'property #'kw-args))]
+       (redex-check/mf stx #'form #'lang #'mf-id #'args #'res #'property aufheben? #'kw-args))]
+    [(form lang #:satisfying (jform-id . pats) #:aufheben property . kw-args)
+     (begin
+       (unless (set-empty? bad-kws)
+         (raise-syntax-error 'redex-check (format "~s cannot be used with #:satisfying" (car (set->list bad-kws))) stx))
+       (when (keyword? (syntax-e #'property))
+         (raise-syntax-error 'redex-check "expected a property" stx #'property))
+       (syntax-property
+        (redex-check/jf stx #'form #'lang #'jform-id #'pats #'property #t #'kw-args)
+        'disappeared-use
+        (syntax-local-introduce #'jform-id)))]
     [(form lang #:satisfying (jform-id . pats) property . kw-args)
      (begin
        (unless (set-empty? bad-kws)
@@ -158,7 +169,7 @@
        (when (keyword? (syntax-e #'property))
          (raise-syntax-error 'redex-check "expected a property" stx #'property))
        (syntax-property
-        (redex-check/jf stx #'form #'lang #'jform-id #'pats #'property #'kw-args)
+        (redex-check/jf stx #'form #'lang #'jform-id #'pats #'property aufheben? #'kw-args)
         'disappeared-use
         (syntax-local-introduce #'jform-id)))]
     [(form lang #:satisfying . rest)
@@ -178,7 +189,7 @@
 
 (define-struct gen-fail ())
 
-(define-for-syntax (redex-check/jf orig-stx form lang jf-id pats property kw-args)
+(define-for-syntax (redex-check/jf orig-stx form lang jf-id pats property aufheben? kw-args)
   (define-values (attempts-stx source-stx retries-stx print?-stx size-stx fix-stx keep-going-stx)
     (parse-redex-check-kw-args kw-args orig-stx form))
   (define nts (definition-nts lang orig-stx 'redex-check))
@@ -199,25 +210,42 @@
                                                        #'(names/ellipses ...)
                                                        #'((lookup-binding bindings 'names) ...)
                                                        property)))])
-                (quasisyntax/loc orig-stx
-                  (let ([term-match (λ (generated)
-                                      (cond [(redex-match #,lang #,args-stx (cdr generated)) => values]
-                                            [else (give-up-match-result)]))])
-                    syncheck-exp
-                    (let ([default-attempt-size (λ (s) (add1 (default-attempt-size s)))])
-                      (parameterize ([attempt->size #,size-stx]
-                                     [unsupported-pat-err-name 'redex-check])
-                        (check-one
-                         (λ (size _1 _2)
-                           (values
-                            (match ((make-jf-gen/proc '#,jf-id #,clauses #,lang 'pattern size))
-                              [(and res (? values)) res]
-                              [else (gen-fail)])
-                            #f))
-                         property #,attempts-stx 0 (and #,print?-stx show) #,fix-stx term-match
-                         #,keep-going-stx)))))))
+                (cond
+                  [aufheben?
+                   (quasisyntax/loc orig-stx
+                     (let ([term-match (λ (generated)
+                                         (cond [(redex-match #,lang #,args-stx (cdr generated)) => values]
+                                               [else (give-up-match-result)]))])
+                       syncheck-exp
+                       (parameterize ([unsupported-pat-err-name 'redex-check])
+                         (check-one/aufheben-jf
+                          #,lang '#,jf-id #,clauses 'pattern
+                          property
+                          #:attempts #,attempts-stx
+                          #:source #f
+                          #:show (and #,print?-stx show)
+                          #:term-fix #,fix-stx
+                          #:term-match term-match))))]
+                  [else
+                   (quasisyntax/loc orig-stx
+                     (let ([term-match (λ (generated)
+                                         (cond [(redex-match #,lang #,args-stx (cdr generated)) => values]
+                                               [else (give-up-match-result)]))])
+                       syncheck-exp
+                       (let ([default-attempt-size (λ (s) (add1 (default-attempt-size s)))])
+                         (parameterize ([attempt->size #,size-stx]
+                                        [unsupported-pat-err-name 'redex-check])
+                           (check-one
+                            (λ (size _1 _2)
+                              (values
+                               (match ((make-jf-gen/proc '#,jf-id #,clauses #,lang 'pattern size))
+                                 [(and res (? values)) res]
+                                 [else (gen-fail)])
+                               #f))
+                            property #,attempts-stx 0 (and #,print?-stx show) #,fix-stx term-match
+                            #,keep-going-stx)))))])))
 
-(define-for-syntax (redex-check/mf orig-stx form lang mf-id args-stx res-stx property kw-args)
+(define-for-syntax (redex-check/mf orig-stx form lang mf-id args-stx res-stx property aufheben? kw-args)
   (define-values (attempts-stx source-stx retries-stx print?-stx size-stx fix-stx keep-going-stx)
     (parse-redex-check-kw-args kw-args orig-stx form))
   (define nts (definition-nts lang orig-stx 'redex-check))
@@ -238,26 +266,46 @@
                                                        #'((lookup-binding bindings 'lhs-names) ...
                                                           (lookup-binding bindings 'rhs-names) ...)
                                                        property)))])
-                (quasisyntax/loc orig-stx
-                  (let ([term-match (λ (generated)
-                                      (cond [(redex-match #,lang (#,args-stx #,res-stx)
-                                                         (list (cdr (list-ref generated 0))
-                                                               (list-ref generated 2)))
-                                             => values]
-                                            [else (give-up-match-result)]))])
-                    lhs-syncheck-exp
-                    rhs-syncheck-exp
-                    (let ([default-attempt-size (λ (s) (add1 (default-attempt-size s)))])
-                      (parameterize ([attempt->size #,size-stx])
-                        (check-one
-                         (λ (size _1 _2)
-                           (values
-                            (match ((make-mf-gen/proc 'mf-id mf-id #,lang 'lhs-pat 'rhs-pat size))
-                              [(and res (? values)) res]
-                              [else (gen-fail)])
-                            #f))
-                         property #,attempts-stx 0 (and #,print?-stx show) #,fix-stx term-match
-                         #,keep-going-stx)))))))
+                (cond
+                  [aufheben?
+                   (quasisyntax/loc orig-stx
+                     (let ([term-match (λ (generated)
+                                         (cond [(redex-match #,lang (#,args-stx #,res-stx)
+                                                             (list (cdr (list-ref generated 0))
+                                                                   (list-ref generated 2)))
+                                                => values]
+                                               [else (give-up-match-result)]))])
+                       lhs-syncheck-exp
+                       rhs-syncheck-exp
+                       (check-one/aufheben-mf
+                        #,lang 'mf-id mf-id 'lhs-pat 'rhs-pat
+                        property
+                        #:attempts #,attempts-stx
+                        #:source #f
+                        #:show (and #,print?-stx show)
+                        #:term-fix #,fix-stx
+                        #:term-match term-match)))]
+                  [else
+                   (quasisyntax/loc orig-stx
+                     (let ([term-match (λ (generated)
+                                         (cond [(redex-match #,lang (#,args-stx #,res-stx)
+                                                             (list (cdr (list-ref generated 0))
+                                                                   (list-ref generated 2)))
+                                                => values]
+                                               [else (give-up-match-result)]))])
+                       lhs-syncheck-exp
+                       rhs-syncheck-exp
+                       (let ([default-attempt-size (λ (s) (add1 (default-attempt-size s)))])
+                         (parameterize ([attempt->size #,size-stx])
+                           (check-one
+                            (λ (size _1 _2)
+                              (values
+                               (match ((make-mf-gen/proc 'mf-id mf-id #,lang 'lhs-pat 'rhs-pat size))
+                                 [(and res (? values)) res]
+                                 [else (gen-fail)])
+                               #f))
+                            property #,attempts-stx 0 (and #,print?-stx show) #,fix-stx term-match
+                            #,keep-going-stx)))))])))
 
 (define-for-syntax (redex-check/pat orig-stx form lang pat property
                                     enum-bound-e enum-p-value in-order? ad-hoc?
@@ -502,6 +550,202 @@
                        "internal: bind-prop needs bindings"))]))
        (unless ok?
          (error 'redex-check "property failed on ~v" term))]))
+  (define settings
+    (make-aufheben-settings
+     #:test-cases attempts
+     #:suppress-health-check suppress-hc))
+  (define result (run-aufheben-test test-fn #:settings settings))
+  (cond
+    [(hash-ref result "passed")
+     (when show
+       (show #f
+             (format "no counterexamples in ~a\n"
+                     (format-attempts attempts))))
+     #t]
+    [else
+     (define draws (hash-ref result "draws" '()))
+     (define term-pair (assoc "term" draws))
+     (define term (if term-pair (cdr term-pair) 'unknown))
+     (define err-msg (hash-ref result "error-message" "property failed"))
+     (when show
+       (show #t
+             (format "counterexample found after shrinking~a:\n"
+                     (if source (format " with ~a" source) "")))
+       (pretty-write term (current-error-port)))
+     (raise (make-exn:fail:redex:test
+             (format "counterexample found~a:\n~a"
+                     (if source (format " with ~a" source) "")
+                     err-msg)
+             (current-continuation-marks)
+             source
+             term))]))
+
+;; ------------------------------------------------------------
+;; Aufheben-backed driver for `#:satisfying`
+;;
+;; Redex's judgment-form and metafunction generation live in
+;; search.rkt, which does its own random choices (rule ordering, fail
+;; ordering, coin flips) directly against Racket's `random`.  For the
+;; `#:aufheben` path we parameterize `current-redex-random` (added by
+;; this patch) to a source that calls `aufheben-draw`, so every
+;; random decision search.rkt makes becomes an entry in the choice
+;; sequence Hypothesis shrinks.  Shrinking the sequence therefore
+;; simplifies the derivation: earlier clauses tried first, fewer
+;; backtracks, smaller leaves.
+
+(define (aufheben-redex-random . args)
+  (cond
+    [(null? args)
+     ;; `(random)` → real in [0, 1).  Draw a large-ish integer and
+     ;; normalize, so the choice sequence is discrete and shrinkable.
+     (define N 1000000)
+     (/ (aufheben-draw (gen:integer-in 0 (sub1 N))) 1.0 N)]
+    [else
+     (define n (car args))
+     (cond
+       [(and (exact-integer? n) (positive? n))
+        (aufheben-draw (gen:integer-in 0 (sub1 n)))]
+       [else (error 'aufheben-redex-random "unexpected argument: ~v" n)])]))
+
+(define (run-judgment-search lang mk-clauses pat-quoted jf-id size)
+  (parameterize ([current-redex-random aufheben-redex-random])
+    (define gen (search/next (mk-clauses) pat-quoted size lang))
+    (define res (gen))
+    (cond
+      [(not-failed? res)
+       (define exp (pat->term lang (p*e-p res) (p*e-e res)))
+       (and (not-failed? exp) (cons jf-id exp))]
+      [else #f])))
+
+(define (run-mf-search lang fn metafunc-proc lhs-pat rhs-pat size)
+  (parameterize ([current-redex-random aufheben-redex-random])
+    (define gen (search/next ((metafunc-proc-gen-clauses metafunc-proc))
+                             `(list ,lhs-pat ,rhs-pat)
+                             size
+                             lang))
+    (define res (gen))
+    (cond
+      [(not-failed? res)
+       (match res
+         [(p*e lhs+rhs env)
+          (define lhs+rhs-term (pat->term lang lhs+rhs env))
+          (and (not-failed? lhs+rhs-term)
+               (match lhs+rhs-term
+                 [(list lhs-term rhs-term)
+                  `((,fn ,@lhs-term) = ,rhs-term)]))])]
+      [else #f])))
+
+(define (check-one/aufheben-mf lang fn metafunc-proc lhs-pat-quoted rhs-pat-quoted property
+                               #:attempts attempts
+                               #:source source
+                               #:show show
+                               #:term-fix term-fix
+                               #:term-match term-match
+                               #:suppress-health-check [suppress-hc '()])
+  (define outer-gen
+    (make-compound-generator
+     (lambda ()
+       (define raw
+         (run-mf-search lang fn metafunc-proc lhs-pat-quoted rhs-pat-quoted
+                        aufheben-size-budget))
+       (cond
+         [raw (if term-fix (term-fix raw) raw)]
+         [else (aufheben-assume #f) #f]))))
+  (define (test-fn)
+    (define generated (aufheben-draw outer-gen "term"))
+    (define match-result (and term-match (term-match generated)))
+    (cond
+      [(and term-match (give-up-match-result? match-result))
+       (aufheben-assume #f)]
+      [else
+       (define bindings
+         (and match-result
+              (not (give-up-match-result? match-result))
+              (make-bindings
+               (match-bindings (pick-from-list match-result)))))
+       (define ok?
+         (match property
+           [(term-prop pred) (pred generated)]
+           [(bind-prop pred)
+            (if bindings
+                (pred bindings)
+                (error 'redex-check
+                       "internal: bind-prop needs bindings"))]))
+       (unless ok?
+         (error 'redex-check "property failed on ~v" generated))]))
+  (define settings
+    (make-aufheben-settings
+     #:test-cases attempts
+     #:suppress-health-check suppress-hc))
+  (define result (run-aufheben-test test-fn #:settings settings))
+  (cond
+    [(hash-ref result "passed")
+     (when show
+       (show #f
+             (format "no counterexamples in ~a\n"
+                     (format-attempts attempts))))
+     #t]
+    [else
+     (define draws (hash-ref result "draws" '()))
+     (define term-pair (assoc "term" draws))
+     (define term (if term-pair (cdr term-pair) 'unknown))
+     (define err-msg (hash-ref result "error-message" "property failed"))
+     (when show
+       (show #t
+             (format "counterexample found after shrinking~a:\n"
+                     (if source (format " with ~a" source) "")))
+       (pretty-write term (current-error-port)))
+     (raise (make-exn:fail:redex:test
+             (format "counterexample found~a:\n~a"
+                     (if source (format " with ~a" source) "")
+                     err-msg)
+             (current-continuation-marks)
+             source
+             term))]))
+
+(define (check-one/aufheben-jf lang jf-id mk-clauses pat-quoted property
+                               #:attempts attempts
+                               #:source source
+                               #:show show
+                               #:term-fix term-fix
+                               #:term-match term-match
+                               #:suppress-health-check [suppress-hc '()])
+  (define outer-gen
+    (make-compound-generator
+     (lambda ()
+       (define raw
+         (run-judgment-search lang mk-clauses pat-quoted jf-id
+                              aufheben-size-budget))
+       (cond
+         [raw (if term-fix (term-fix raw) raw)]
+         [else
+          ;; Search failed to find a witness for this choice sequence;
+          ;; drop this test case so the runner moves on.
+          (aufheben-assume #f)
+          ;; aufheben-assume raises; control does not return here.
+          #f]))))
+  (define (test-fn)
+    (define generated (aufheben-draw outer-gen "term"))
+    (define match-result (and term-match (term-match generated)))
+    (cond
+      [(and term-match (give-up-match-result? match-result))
+       (aufheben-assume #f)]
+      [else
+       (define bindings
+         (and match-result
+              (not (give-up-match-result? match-result))
+              (make-bindings
+               (match-bindings (pick-from-list match-result)))))
+       (define ok?
+         (match property
+           [(term-prop pred) (pred generated)]
+           [(bind-prop pred)
+            (if bindings
+                (pred bindings)
+                (error 'redex-check
+                       "internal: bind-prop needs bindings"))]))
+       (unless ok?
+         (error 'redex-check "property failed on ~v" generated))]))
   (define settings
     (make-aufheben-settings
      #:test-cases attempts
