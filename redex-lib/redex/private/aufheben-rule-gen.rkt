@@ -18,7 +18,9 @@
          "search.rkt"
          "pat-unify.rkt"
          "jdg-gen.rkt"
+         "rg.rkt"
          "struct.rkt"
+         "aufheben-gen.rkt"
          aufheben/runner)
 
 (provide jf->aufheben-generator
@@ -122,21 +124,29 @@
 (define (jf->aufheben-generator lang clauses input-pat budget)
   (make-compound-generator
    (lambda ()
-     (define fresh-pat
-       (parameterize ([unique-name-nums 0])
-         (fresh-pat-vars input-pat (make-hash))))
-     (define final-env
-       (run-clauses lang clauses fresh-pat empty-env budget))
-     (define grounded
-       (unify fresh-pat 'any final-env lang))
-     (cond
-       [(not-failed? grounded)
-        (define ground
-          (pat->term lang (p*e-p grounded) (p*e-e grounded)))
-        (cond
-          [(not-failed? ground) ground]
-          [else (aufheben-assume #f)])]
-       [else (aufheben-assume #f)]))))
+     ;; Parameterize the rg.rkt decision unit to aufheben's source so
+     ;; that leaf grounding (when `pat->term` encounters an unbound
+     ;; non-terminal and falls through to `gen-term` from jdg-gen.rkt)
+     ;; consumes from the same choice sequence Hypothesis is shrinking.
+     ;; Without this the leaves come from Racket's PRNG and
+     ;; `(valid (pair n_1 n_2))` shrinks to arbitrary numbers like
+     ;; `(pair 6 1)` instead of the structural minimum.
+     (parameterize ([generation-decisions aufheben-decisions@])
+       (define fresh-pat
+         (parameterize ([unique-name-nums 0])
+           (fresh-pat-vars input-pat (make-hash))))
+       (define final-env
+         (run-clauses lang clauses fresh-pat empty-env budget))
+       (define grounded
+         (unify fresh-pat 'any final-env lang))
+       (cond
+         [(not-failed? grounded)
+          (define ground
+            (pat->term lang (p*e-p grounded) (p*e-e grounded)))
+          (cond
+            [(not-failed? ground) ground]
+            [else (aufheben-assume #f)])]
+         [else (aufheben-assume #f)])))))
 
 ;; mf->aufheben-generator wraps the same machinery for metafunctions.
 ;; Metafunction clauses come from `metafunc-proc-gen-clauses` and use

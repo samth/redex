@@ -65,6 +65,8 @@
      "binding-forms-test.rkt"
      "rg-test.rkt"
      "gen-test.rkt"
+     "aufheben-check-test.rkt"
+     "aufheben-real-langs-test.rkt"
      "keyword-macros-test.rkt"
      "core-layout-test.rkt"
      "pict-test.rkt"
