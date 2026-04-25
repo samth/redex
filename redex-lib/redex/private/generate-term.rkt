@@ -551,9 +551,28 @@
   (define outer-gen
     (make-compound-generator
      (lambda ()
-       (define-values (raw-term _bindings)
-         (compiled aufheben-size-budget 1 default-retries))
-       (if term-fix (term-fix raw-term) raw-term))))
+       ;; rg.rkt's pattern walker delegates most decisions to the
+       ;; `decisions^` unit (here `aufheben-decisions@`), but a few
+       ;; sub-cases — `pick-from-list` over multi-element option lists,
+       ;; `exotic-choice?`, `use-lang-literal?` — read Racket's PRNG
+       ;; directly via `generator-random`. That's the source of the
+       ;; "different call to draw() than expected" flaky reports we'd
+       ;; see otherwise: across test cases the PRNG advances, so the
+       ;; same Hypothesis byte sequence walks a different number of
+       ;; aufheben-draws. Seed a fresh PRNG from an aufheben-draw at
+       ;; the top of each test so generation is deterministic in the
+       ;; choice sequence alone.
+       (define seed (aufheben-draw (gen:integer-in 0 #xFFFFFFFF) "rng-seed"))
+       (define rng (vector->pseudo-random-generator
+                    (vector (max 1 (modulo seed (sub1 (expt 2 31))))
+                            0 0 1 0 0)))
+       (parameterize ([redex-pseudo-random-generator rng])
+         (define raw
+           (with-handlers ([exn:fail? (lambda (_) (aufheben-assume #f))])
+             (call-with-values
+              (lambda () (compiled aufheben-size-budget 1 default-retries))
+              list)))
+         (if term-fix (term-fix (car raw)) (car raw))))))
   (define (test-fn)
     (define term (aufheben-draw outer-gen "term"))
     (define match-result (and term-match (term-match term)))
