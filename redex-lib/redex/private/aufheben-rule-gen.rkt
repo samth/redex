@@ -25,14 +25,29 @@
 
 (provide jf->aufheben-generator
          mf->aufheben-generator
-         aufheben-rule-budget)
+         aufheben-rule-budget
+         aufheben-recursive-bias-flips)
 
 ;; Recursion bound on derivation depth for #:aufheben.  Six levels is
 ;; enough for typical typing/eval judgments; deeper judgments raise a
 ;; filter-too-much aufheben health-check failure unless the user
-;; suppresses it.  Hard-coded for v1; a future `#:depth-bound` keyword
-;; can expose it.
-(define aufheben-rule-budget 6)
+;; suppresses it.  Exposed as a parameter so callers can scale the
+;; budget for harder properties.
+(define aufheben-rule-budget (make-parameter 6))
+
+;; Bias toward recursive (non-base-case) rules. Encoded as the number
+;; of `gen:boolean` coin flips required to choose a base case: we pick
+;; base only if ALL flips come up #f, recursive otherwise. With N
+;; flips, the base probability is 2^-N, so 2 flips = 25% base / 75%
+;; recursive, 3 flips = 12.5% / 87.5%, etc.
+;;
+;; This approach (rather than a single biased integer) is necessary
+;; because Hypothesis's `gen:integer-in` is heavily biased toward 0
+;; even on fresh draws — small "interesting" values appear far more
+;; than a uniform distribution would suggest. Booleans, on the other
+;; hand, are roughly 50/50 on fresh draws and shrink to #f, which is
+;; exactly the per-flip distribution this bias scheme assumes.
+(define aufheben-recursive-bias-flips (make-parameter 2))
 
 ;; ------------------------------------------------------------
 ;; Base-case classification
@@ -52,29 +67,57 @@
      (hash-set! base-case-cache clauses result)
      result]))
 
+;; Identify a clause-set by the first clause's head-pat. (Clause-list
+;; values returned by `prem-mk-clauses` aren't eq? across calls even
+;; for the same judgment, so list-identity is unreliable. Identifying
+;; by an element of the conclusion pattern is robust because all rules
+;; of one judgment-form share the conclusion's outer form.)
+(define (clauses-fingerprint clauses)
+  (cond
+    [(null? clauses) #f]
+    [else
+     (define hp (clause-head-pat (car clauses)))
+     (when (getenv "AUF_DEBUG_FP")
+       (eprintf "  fingerprint of ~v~n" hp))
+     ;; A judgment-form rule's head-pat is (list <jf-id> arg-pats ...);
+     ;; pull the jf-id out as the fingerprint.
+     (cond
+       [(and (pair? hp) (eq? 'list (car hp)) (pair? (cdr hp)))
+        (cadr hp)]
+       [else hp])]))
+
 (define (compute-base-cases clauses)
-  ;; Reachability from a clause's prems back to the input `clauses`.
-  ;; A prem's `mk-clauses` thunk returns the list of clauses for the
-  ;; sub-judgment; two prems referencing the same judgment produce
-  ;; eq?-identical thunks, so we use eq? on the thunk to compare.
-  (define target-thunks
-    ;; Crude fingerprint: the *list of clauses* itself isn't returned
-    ;; by any prem; what's returned is via `(prem-mk-clauses p)`.  So
-    ;; we identify "same as us" by checking whether the thunk produces
-    ;; the same clause list (eq?).  Cheap: just call the thunks once.
-    (let ()
-      (define seen (make-hasheq))
-      (hash-set! seen clauses #t)
-      seen))
+  ;; A clause is "base" iff none of its direct judgment premises calls
+  ;; back to the same judgment-form. We identify "same form" by
+  ;; comparing fingerprints of the clause lists (the outer symbol of
+  ;; the conclusion's head-pat — `tc-down` for tc-down rules, etc.).
+  ;; Mutually recursive judgments still get under-classified, but the
+  ;; common direct-self-recursion case is now correct.
+  (define our-fingerprint
+    (and (pair? clauses)
+         ;; Use the head-pat structure (compiled redex pattern) of the
+         ;; first rule plus the rule count as a stable fingerprint. The
+         ;; clauses-list returned by `prem-mk-clauses` is freshly
+         ;; constructed each call, so we can't compare lists or struct
+         ;; instances directly; but `clause-head-pat` is a syntax-level
+         ;; quoted pattern that's `equal?` across constructions of the
+         ;; same rule.
+         (cons (length clauses) (clause-head-pat (car clauses)))))
   (for/list ([c (in-list clauses)])
     (define recursive?
       (for/or ([p (in-list (clause-prems c))])
-        (define prem-clauses ((prem-mk-clauses p)))
-        (eq? prem-clauses clauses)))
+        (define pc ((prem-mk-clauses p)))
+        (and our-fingerprint
+             (pair? pc)
+             (equal? our-fingerprint
+                     (cons (length pc) (clause-head-pat (car pc)))))))
     (cons c (not recursive?))))
 
 (define (base-clauses partition)
   (for/list ([cell (in-list partition)] #:when (cdr cell)) (car cell)))
+
+(define (recursive-clauses partition)
+  (for/list ([cell (in-list partition)] #:when (not (cdr cell))) (car cell)))
 
 ;; ------------------------------------------------------------
 ;; Core: pick a clause, unify, recurse on prems
@@ -84,10 +127,29 @@
 ;; Calls aufheben-draw to pick the rule and its sub-derivations.
 (define (run-clauses lang clauses input-pat env budget)
   (define partition (classify-clauses clauses))
+  (define base (base-clauses partition))
+  (define recursive (recursive-clauses partition))
   (define avail
     (cond
-      [(positive? budget) clauses]
-      [else (base-clauses partition)]))
+      [(and (not (positive? budget)) (pair? base))
+       base]
+      [(and (pair? base) (pair? recursive))
+       ;; Pick base only when every coin flip is #f (the shrunk value).
+       ;; This biases default generation toward recursive (any single
+       ;; #t flip selects recursive) while still letting the shrinker
+       ;; reach base cases by collapsing all flips to #f. Hypothesis
+       ;; biases bool draws strongly toward #f even on fresh tests, so
+       ;; in practice ~3 flips give roughly 50/50 base/recursive — we
+       ;; lean on the parameter for finer control.
+       (define flips (aufheben-recursive-bias-flips))
+       (define all-false?
+         (for/and ([_ (in-range flips)])
+           (not (aufheben-draw gen:boolean))))
+       (cond
+         [all-false? base]
+         [else recursive])]
+      [(pair? recursive) recursive]
+      [else base]))
   (when (null? avail)
     (aufheben-assume #f))
   (define rule-idx

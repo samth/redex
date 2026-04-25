@@ -726,7 +726,7 @@
                                #:suppress-health-check [suppress-hc '()])
   (define clauses (mk-clauses))
   (define witness-gen
-    (jf->aufheben-generator lang clauses pat-quoted aufheben-rule-budget))
+    (jf->aufheben-generator lang clauses pat-quoted (aufheben-rule-budget)))
   (run-aufheben-jf-test lang jf-id witness-gen property attempts
                         source show term-fix term-match suppress-hc))
 
@@ -740,7 +740,7 @@
   (define witness-gen
     (mf->aufheben-generator lang fn metafunc-proc
                             lhs-pat-quoted rhs-pat-quoted
-                            aufheben-rule-budget))
+                            (aufheben-rule-budget)))
   (run-aufheben-mf-test lang witness-gen property attempts
                         source show term-fix term-match suppress-hc))
 
