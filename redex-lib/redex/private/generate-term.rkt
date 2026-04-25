@@ -192,7 +192,7 @@
 
 (define-for-syntax (redex-check/jf orig-stx form lang jf-id pats property aufheben? kw-args)
   (define-values (attempts-stx source-stx retries-stx print?-stx size-stx fix-stx keep-going-stx)
-    (parse-redex-check-kw-args kw-args orig-stx form))
+    (parse-redex-check-kw-args (drop-suppress-hc kw-args) orig-stx form))
   (define nts (definition-nts lang orig-stx 'redex-check))
   (unless (judgment-form-id? jf-id)
     (raise-syntax-error 'redex-check "expected a judgment-form" jf-id))
@@ -213,20 +213,22 @@
                                                        property)))])
                 (cond
                   [aufheben?
-                   (quasisyntax/loc orig-stx
-                     (let ([term-match (λ (generated)
-                                         (cond [(redex-match #,lang #,args-stx (cdr generated)) => values]
-                                               [else (give-up-match-result)]))])
-                       syncheck-exp
-                       (parameterize ([unsupported-pat-err-name 'redex-check])
-                         (check-one/aufheben-jf
-                          #,lang '#,jf-id #,clauses 'pattern
-                          property
-                          #:attempts #,attempts-stx
-                          #:source #f
-                          #:show (and #,print?-stx show)
-                          #:term-fix #,fix-stx
-                          #:term-match term-match))))]
+                   (with-syntax ([suppress-hc (extract-suppress-hc kw-args)])
+                     (quasisyntax/loc orig-stx
+                       (let ([term-match (λ (generated)
+                                           (cond [(redex-match #,lang #,args-stx (cdr generated)) => values]
+                                                 [else (give-up-match-result)]))])
+                         syncheck-exp
+                         (parameterize ([unsupported-pat-err-name 'redex-check])
+                           (check-one/aufheben-jf
+                            #,lang '#,jf-id #,clauses 'pattern
+                            property
+                            #:attempts #,attempts-stx
+                            #:source #f
+                            #:show (and #,print?-stx show)
+                            #:term-fix #,fix-stx
+                            #:term-match term-match
+                            #:suppress-health-check suppress-hc)))))]
                   [else
                    (quasisyntax/loc orig-stx
                      (let ([term-match (λ (generated)
@@ -248,7 +250,7 @@
 
 (define-for-syntax (redex-check/mf orig-stx form lang mf-id args-stx res-stx property aufheben? kw-args)
   (define-values (attempts-stx source-stx retries-stx print?-stx size-stx fix-stx keep-going-stx)
-    (parse-redex-check-kw-args kw-args orig-stx form))
+    (parse-redex-check-kw-args (drop-suppress-hc kw-args) orig-stx form))
   (define nts (definition-nts lang orig-stx 'redex-check))
   (define m (metafunc mf-id))
   (unless m (raise-syntax-error 'generate-term "expected a metafuction" mf-id))
@@ -269,23 +271,25 @@
                                                        property)))])
                 (cond
                   [aufheben?
-                   (quasisyntax/loc orig-stx
-                     (let ([term-match (λ (generated)
-                                         (cond [(redex-match #,lang (#,args-stx #,res-stx)
-                                                             (list (cdr (list-ref generated 0))
-                                                                   (list-ref generated 2)))
-                                                => values]
-                                               [else (give-up-match-result)]))])
-                       lhs-syncheck-exp
-                       rhs-syncheck-exp
-                       (check-one/aufheben-mf
-                        #,lang 'mf-id mf-id 'lhs-pat 'rhs-pat
-                        property
-                        #:attempts #,attempts-stx
-                        #:source #f
-                        #:show (and #,print?-stx show)
-                        #:term-fix #,fix-stx
-                        #:term-match term-match)))]
+                   (with-syntax ([suppress-hc (extract-suppress-hc kw-args)])
+                     (quasisyntax/loc orig-stx
+                       (let ([term-match (λ (generated)
+                                           (cond [(redex-match #,lang (#,args-stx #,res-stx)
+                                                               (list (cdr (list-ref generated 0))
+                                                                     (list-ref generated 2)))
+                                                  => values]
+                                                 [else (give-up-match-result)]))])
+                         lhs-syncheck-exp
+                         rhs-syncheck-exp
+                         (check-one/aufheben-mf
+                          #,lang 'mf-id mf-id 'lhs-pat 'rhs-pat
+                          property
+                          #:attempts #,attempts-stx
+                          #:source #f
+                          #:show (and #,print?-stx show)
+                          #:term-fix #,fix-stx
+                          #:term-match term-match
+                          #:suppress-health-check suppress-hc))))]
                   [else
                    (quasisyntax/loc orig-stx
                      (let ([term-match (λ (generated)
@@ -318,7 +322,7 @@
                   'redex-check #t pat)]
                 [show (show-message orig-stx)])
     (define-values (attempts-stx source-stx retries-stx print?-stx size-stx fix-stx keep-going-stx)
-      (parse-redex-check-kw-args kw-args orig-stx form)) 
+      (parse-redex-check-kw-args (drop-suppress-hc kw-args) orig-stx form))
     (with-syntax ([property #`(bind-prop
                                (λ (bindings)
                                  #,(bind-pattern-names 'redex-check
@@ -389,14 +393,16 @@
                        property att ret (and print? show) fix (and fix term-match)
                        keep-going?)]
                    [aufheben?
-                    #`(check-one/aufheben
-                       #,lang `pattern
-                       property
-                       #:attempts att
-                       #:source #f
-                       #:show (and print? show)
-                       #:term-fix fix
-                       #:term-match term-match)]
+                    (with-syntax ([suppress-hc (extract-suppress-hc kw-args)])
+                      #`(check-one/aufheben
+                         #,lang `pattern
+                         property
+                         #:attempts att
+                         #:source #f
+                         #:show (and print? show)
+                         #:term-fix fix
+                         #:term-match term-match
+                         #:suppress-health-check suppress-hc))]
                    [else
                     #`(check-one
                        (default-generator #,lang `pattern att)
@@ -494,6 +500,25 @@
                         kw-args
                         orig-stx
                         (syntax-e form-name))))
+
+;; Extract the value of #:suppress-health-check from a keyword-args list,
+;; defaulting to '(). This keyword is only meaningful on the #:aufheben
+;; path; it is silently ignored on others.
+(define-for-syntax (extract-suppress-hc kw-args)
+  (let loop ([stx kw-args])
+    (syntax-case stx ()
+      [() #'(quote ())]
+      [(#:suppress-health-check val . rest) #'val]
+      [(_ . rest) (loop #'rest)])))
+
+;; Drop #:suppress-health-check (which parse-redex-check-kw-args does not
+;; know about) before forwarding the rest to the standard keyword parser.
+(define-for-syntax (drop-suppress-hc kw-args)
+  (let loop ([stx kw-args])
+    (syntax-case stx ()
+      [() '()]
+      [(#:suppress-health-check val . rest) (loop #'rest)]
+      [(kw arg . rest) (cons #'kw (cons #'arg (loop #'rest)))])))
 
 (define (format-attempts a)
   (format "~a attempt~a" a (if (= 1 a) "" "s")))
