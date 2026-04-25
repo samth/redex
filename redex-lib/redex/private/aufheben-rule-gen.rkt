@@ -77,8 +77,6 @@
     [(null? clauses) #f]
     [else
      (define hp (clause-head-pat (car clauses)))
-     (when (getenv "AUF_DEBUG_FP")
-       (eprintf "  fingerprint of ~v~n" hp))
      ;; A judgment-form rule's head-pat is (list <jf-id> arg-pats ...);
      ;; pull the jf-id out as the fingerprint.
      (cond
@@ -120,34 +118,63 @@
   (for/list ([cell (in-list partition)] #:when (not (cdr cell))) (car cell)))
 
 ;; ------------------------------------------------------------
+;; Per-judgment budget bookkeeping
+;;
+;; A single linear counter would have helper relations (uh, unify,
+;; tc-up under let-poly, …) drain the budget before the "interesting"
+;; recursion (the typing judgment proper) gets a chance to expand.
+;; Track a per-judgment counter instead, keyed by clause-fingerprint:
+;; only self-recursion in judgment X consumes X's counter; calls into
+;; helper judgments use the helper's own counter.
+
+(define (initial-budget) (aufheben-rule-budget))
+
+;; Get this judgment's remaining budget, defaulting to a fresh
+;; (initial-budget) for judgments not yet seen.
+(define (judgment-budget budget-map fp)
+  (hash-ref budget-map fp (initial-budget)))
+
+(define (set-judgment-budget budget-map fp n)
+  (hash-set budget-map fp n))
+
+;; Counter that the rule-bias decisions drive `aufheben-target` with.
+;; A higher value tells Hypothesis "this choice sequence built more
+;; structure", which biases its optimizer toward exploring sequences
+;; that produce larger derivations even when the underlying
+;; integer/boolean draws lean small.
+(define recursive-pick-counter (make-parameter #f))
+
+(define (bump-recursive-counter!)
+  (define c (recursive-pick-counter))
+  (when c (set-box! c (add1 (unbox c)))))
+
+;; ------------------------------------------------------------
 ;; Core: pick a clause, unify, recurse on prems
 
 ;; Return a `p*e` whose env extends `env` with the bindings produced
 ;; by applying some clause from `clauses` to the input pattern.
-;; Calls aufheben-draw to pick the rule and its sub-derivations.
-(define (run-clauses lang clauses input-pat env budget)
+;; `budget-map` is a hasheqv from clause-fingerprint to remaining
+;; depth for that judgment.
+(define (run-clauses lang clauses input-pat env budget-map)
+  (define our-fp (clauses-fingerprint clauses))
+  (define our-budget (judgment-budget budget-map our-fp))
   (define partition (classify-clauses clauses))
   (define base (base-clauses partition))
   (define recursive (recursive-clauses partition))
   (define avail
     (cond
-      [(and (not (positive? budget)) (pair? base))
+      [(and (not (positive? our-budget)) (pair? base))
        base]
       [(and (pair? base) (pair? recursive))
-       ;; Pick base only when every coin flip is #f (the shrunk value).
-       ;; This biases default generation toward recursive (any single
-       ;; #t flip selects recursive) while still letting the shrinker
-       ;; reach base cases by collapsing all flips to #f. Hypothesis
-       ;; biases bool draws strongly toward #f even on fresh tests, so
-       ;; in practice ~3 flips give roughly 50/50 base/recursive — we
-       ;; lean on the parameter for finer control.
        (define flips (aufheben-recursive-bias-flips))
        (define all-false?
          (for/and ([_ (in-range flips)])
            (not (aufheben-draw gen:boolean))))
        (cond
          [all-false? base]
-         [else recursive])]
+         [else
+          (bump-recursive-counter!)
+          recursive])]
       [(pair? recursive) recursive]
       [else base]))
   (when (null? avail)
@@ -160,19 +187,26 @@
   (define clause-fresh (fresh-clause-vars raw-clause))
   (define p*e1 (do-unification clause-fresh input-pat env))
   (cond
-    [(not p*e1)
-     ;; This rule's conclusion / where-clauses don't match the caller;
-     ;; reject and let the runner skip this test case.
-     (aufheben-assume #f)]
+    [(not p*e1) (aufheben-assume #f)]
     [else
-     ;; Process the clause's prems sequentially, threading env.
      (for/fold ([acc-env (p*e-e p*e1)])
                ([p (in-list (clause-prems clause-fresh))])
        (define sub-clauses ((prem-mk-clauses p)))
        (define sub-input (prem-pat p))
-       (define sub-result
-         (run-clauses lang sub-clauses sub-input acc-env (sub1 budget)))
-       sub-result)]))
+       (define sub-fp (clauses-fingerprint sub-clauses))
+       (define sub-budget-map
+         (cond
+           [(equal? sub-fp our-fp)
+            ;; Self-recursion: drain our judgment's counter.
+            (set-judgment-budget budget-map our-fp (sub1 our-budget))]
+           [else
+            ;; Helper judgment: it has its own counter (lazily
+            ;; initialized to (initial-budget) on first use). We don't
+            ;; touch our judgment's counter, so the typing judgment
+            ;; can still recurse to its full depth even after a deep
+            ;; trip through unify/uh.
+            budget-map]))
+       (run-clauses lang sub-clauses sub-input acc-env sub-budget-map))]))
 
 ;; jf->aufheben-generator returns a compound aufheben generator that
 ;; produces a ground term matching `input-pat`, suitable for handing
@@ -183,7 +217,13 @@
 ;; run the rule-walking expansion, then unify the fresh pattern
 ;; against `'any` to coerce remaining nt placeholders into ground
 ;; values (`pat->term` requires fully bound nts).
-(define (jf->aufheben-generator lang clauses input-pat budget)
+(define (term-node-count t)
+  (cond
+    [(pair? t) (+ 1 (term-node-count (car t)) (term-node-count (cdr t)))]
+    [(null? t) 0]
+    [else 1]))
+
+(define (jf->aufheben-generator lang clauses input-pat _ignored-budget)
   (make-compound-generator
    (lambda ()
      ;; Parameterize the rg.rkt decision unit to aufheben's source so
@@ -193,12 +233,14 @@
      ;; Without this the leaves come from Racket's PRNG and
      ;; `(valid (pair n_1 n_2))` shrinks to arbitrary numbers like
      ;; `(pair 6 1)` instead of the structural minimum.
-     (parameterize ([generation-decisions aufheben-decisions@])
+     (define rec-counter (box 0))
+     (parameterize ([generation-decisions aufheben-decisions@]
+                    [recursive-pick-counter rec-counter])
        (define fresh-pat
          (parameterize ([unique-name-nums 0])
            (fresh-pat-vars input-pat (make-hash))))
        (define final-env
-         (run-clauses lang clauses fresh-pat empty-env budget))
+         (run-clauses lang clauses fresh-pat empty-env (hash)))
        (define grounded
          (unify fresh-pat 'any final-env lang))
        (cond
@@ -206,7 +248,16 @@
           (define ground
             (pat->term lang (p*e-p grounded) (p*e-e grounded)))
           (cond
-            [(not-failed? ground) ground]
+            [(not-failed? ground)
+             ;; Tell Hypothesis's optimizer to prefer choice sequences
+             ;; that produce larger derivations. Targeting on rec-pick
+             ;; count and final term size both help: the former drives
+             ;; the rule-bias decisions to flip toward "recursive",
+             ;; the latter drives leaf-content choices to expand
+             ;; instead of contract.
+             (aufheben-target (unbox rec-counter) "recursive-picks")
+             (aufheben-target (term-node-count ground) "term-size")
+             ground]
             [else (aufheben-assume #f)])]
          [else (aufheben-assume #f)])))))
 
