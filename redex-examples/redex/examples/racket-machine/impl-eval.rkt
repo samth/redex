@@ -42,10 +42,10 @@
                    [current-output-port out-out])
       (write timeout in-out)
       (write (serialize expr) in-out)
-      (if (system (format "racket -X ~a ~a"
-                          (find-executable-path 
-                           (find-system-path 'exec-file)
-                           (find-system-path 'collects-dir))
-                          impl-exec-path))
+      (if (system* (find-executable-path (find-system-path 'exec-file) #f)
+                   "-X"
+                   (find-executable-path (find-system-path 'exec-file)
+                                         (find-system-path 'collects-dir))
+                   impl-exec-path)
           (deserialize (read out-in))
           (error 'eval-impl-external "failed to evaluate ~a" expr)))))
