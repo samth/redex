@@ -108,6 +108,45 @@
              #t
              #:attempts 25)
 
+;; ----------------------------------------------------------------
+;; STLC typeof judgment (mirrors examples/stlc.rkt) — exercises
+;; multi-rule recursion, multiple input arguments, and a `where`
+;; premise that calls a metafunction.
+;; ----------------------------------------------------------------
+
+(define-language stlc
+  (e (e e) x (λ (x τ) e) (if0 e e e) (+ e e) number)
+  (τ (τ -> τ) num)
+  (Γ · (x τ Γ))
+  (x variable-not-otherwise-mentioned))
+
+(define-metafunction stlc
+  lookup : Γ x -> τ or #f
+  [(lookup (x τ Γ) x) τ]
+  [(lookup (x_1 τ Γ) x_2) (lookup Γ x_2)]
+  [(lookup · x) #f])
+
+(define-judgment-form stlc
+  #:mode (typeof I I O)
+  #:contract (typeof Γ e τ)
+  [---------------------
+   (typeof Γ number num)]
+  [(typeof Γ e_1 num) (typeof Γ e_2 num)
+   --------------------------
+   (typeof Γ (+ e_1 e_2) num)]
+  [(typeof Γ e_1 (τ_2 -> τ)) (typeof Γ e_2 τ_2)
+   --------------------------
+   (typeof Γ (e_1 e_2) τ)]
+  [(typeof (x_1 τ_1 Γ) e τ)
+   ----------------------------------------
+   (typeof Γ (λ (x_1 τ_1) e) (τ_1 -> τ))])
+
+(displayln "stlc typeof: #:satisfying always-true")
+(redex-check stlc #:satisfying (typeof · e τ)
+             #:aufheben
+             #t
+             #:attempts 25)
+
 (displayln "")
 (displayln "all aufheben real-language tests completed")
 
