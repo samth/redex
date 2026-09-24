@@ -6,12 +6,17 @@
 
 ;; Tests for the #:aufheben strategy of redex-check.
 ;;
-;; These tests require the hegel-core server; a first run may take
-;; several seconds while `uv` fetches the server.
+;; These tests load aufheben's libhegel engine, which aufheben downloads
+;; on first use.
 
 (define-language L
   (e ::= (e e) x (λ (x) e) number)
   (x ::= variable-not-otherwise-mentioned))
+
+;; The keyword-rejection tests expand redex-check forms at run time, so
+;; they need a namespace where redex-check and L are bound.
+(define-namespace-anchor anchor)
+(define module-ns (namespace-anchor->namespace anchor))
 
 ;; ---------- Passing properties ----------
 
@@ -54,19 +59,20 @@
   (with-handlers ([exn:fail:syntax?
                    (lambda (_) (void))])
     (eval '(redex-check L e #:aufheben #t
-                        #:attempt-size (lambda (n) 3)))
+                        #:attempt-size (lambda (n) 3))
+          module-ns)
     (error 'test-5 "expected syntax error for #:attempt-size + #:aufheben")))
 
 (define (test-6:keep-going-rejected)
   (with-handlers ([exn:fail:syntax?
                    (lambda (_) (void))])
-    (eval '(redex-check L e #:aufheben #t #:keep-going? #t))
+    (eval '(redex-check L e #:aufheben #t #:keep-going? #t) module-ns)
     (error 'test-6 "expected syntax error for #:keep-going? + #:aufheben")))
 
 (define (test-7:ad-hoc-conflict)
   (with-handlers ([exn:fail:syntax?
                    (lambda (_) (void))])
-    (eval '(redex-check L e #:ad-hoc #:aufheben #t))
+    (eval '(redex-check L e #:ad-hoc #:aufheben #t) module-ns)
     (error 'test-7 "expected syntax error combining strategies")))
 
 ;; ---------- #:satisfying + #:aufheben ----------
