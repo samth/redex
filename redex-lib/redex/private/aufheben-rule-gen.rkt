@@ -138,7 +138,11 @@
 ;; lead back to the same clause set.  We compute this once per
 ;; clause-set identity (eq? on the list) and cache it.
 
-(define base-case-cache (make-hasheq))
+;; Clause lists are often fresh on each call (see
+;; `clauses-fingerprint`), so a strong table would keep every one alive
+;; for the life of the process.  Ephemeron entries go away with their
+;; key, even though each cached result refers to that key.
+(define base-case-cache (make-ephemeron-hasheq))
 
 (define (classify-clauses clauses)
   (define cached (hash-ref base-case-cache clauses #f))
@@ -824,6 +828,35 @@
     [(null? t) 0]
     [else 1]))
 
+;; Is some variable in `eqs` bound, directly or through the structure
+;; of its pattern, to a pattern that contains itself?  Such a binding
+;; stands for an infinite term, and `pat->term` recurses on it until
+;; memory runs out.
+(define (cyclic-env? eqs)
+  (for/or ([(k v) (in-hash eqs)])
+    (and (lvar? k)
+         (pattern-mentions? eqs v (lvar-id k)))))
+
+;; Does pattern `p` refer to variable `target`, following bindings?
+(define (pattern-mentions? eqs p target)
+  (let loop ([p p] [seen (hasheq)])
+    (match p
+      [(lvar x)
+       (or (eq? x target)
+           (and (not (hash-ref seen x #f))
+                (loop (hash-ref eqs (lvar x) #f) (hash-set seen x #t))))]
+      [`(name ,x ,sub)
+       (or (eq? x target)
+           (and (not (hash-ref seen x #f))
+                (or (loop (hash-ref eqs (lvar x) #f) (hash-set seen x #t))
+                    (loop sub seen))))]
+      [(? pair?) (for/or ([q (in-list p)]) (loop q seen))]
+      [_ #f])))
+
+;; Test cases rejected because their environment was cyclic.
+(define cyclic-rejections (box 0))
+(provide cyclic-rejections)
+
 (define (jf->aufheben-generator lang clauses input-pat _ignored-budget)
   (make-compound-generator
    (lambda ()
@@ -836,18 +869,26 @@
      ;; `(pair 6 1)` instead of the structural minimum.
      (define rec-counter (box 0))
      (define fuel (box (aufheben-search-fuel)))
+     ;; Fresh-name numbering starts at 0 for every test case and covers
+     ;; the whole generation, not only the input renaming: the names
+     ;; decide how unification links variables, so numbering that
+     ;; carried over from earlier test cases would make replaying the
+     ;; same choices take a different path.
      (parameterize ([generation-decisions aufheben-decisions@]
                     [recursive-pick-counter rec-counter]
-                    [current-fuel fuel])
+                    [current-fuel fuel]
+                    [unique-name-nums 0])
        (define fresh-pat
-         (parameterize ([unique-name-nums 0])
-           (fresh-pat-vars input-pat (make-hash))))
+         (fresh-pat-vars input-pat (make-hash)))
        (define final-env
          (run-clauses lang clauses fresh-pat empty-env (hash)))
        (when (not final-env) (aufheben-assume #f))
        (define grounded
          (unify fresh-pat 'any final-env lang))
        (cond
+         [(and (not-failed? grounded) (cyclic-env? (env-eqs (p*e-e grounded))))
+          (set-box! cyclic-rejections (add1 (unbox cyclic-rejections)))
+          (aufheben-assume #f)]
          [(not-failed? grounded)
           (define ground
             (pat->term lang (p*e-p grounded) (p*e-e grounded)))
