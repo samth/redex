@@ -18,11 +18,15 @@
         [(symbol? sexp) 
          (when (equal? sexp var)
            (set! found-exact-var? #t))
+         ;; Only the digits after var-prefix count: when var is all
+         ;; digits, var-prefix is var itself, and a symbol like 0012
+         ;; next to var 001 must count as 2, not 12.
          (define str (symbol->string sexp))
-         (define match (regexp-match #rx"([0-9]+)$" str))
-         (if (and match
-                  (is-prefix? var-prefix str))
-             (set-add nums (string->number (list-ref match 1)))
+         (define suffix
+           (and (is-prefix? var-prefix str)
+                (substring str (string-length var-prefix))))
+         (if (and suffix (regexp-match? #rx"^[0-9]+$" suffix))
+             (set-add nums (string->number suffix))
              nums)]
         [else nums])))
   (cond

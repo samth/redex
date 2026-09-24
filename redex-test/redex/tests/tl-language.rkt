@@ -902,6 +902,8 @@
 (test (variable-not-in (term (x x1 x1 x2 x2)) 'x)
       (term x3))
 (test (variable-not-in (term (|| |1|)) '||) '|2|)
+(test (variable-not-in (term (|0012| |001|)) '|001|) '|0011|)
+(test (variable-not-in (term (|001| |0011| |0012|)) '|001|) '|0013|)
 
 (test (variables-not-in (term (x y z)) '(x))
       '(x1))
