@@ -367,11 +367,11 @@ Capture avoiding substitution
    (let ([x (subst M x M_x)]) N)]
   [(subst (λ y M) x M_x)
    (λ x_new (subst (replace M y x_new) x M_x))
-   (where x_new ,(variable-not-in (term (x y M))
+   (where x_new ,(variable-not-in (term (x y M M_x))
                                   (term y)))]
   [(subst (let ([y N]) M) x M_x)
    (let ([x_new (subst N x M_x)]) (subst (replace M y x_new) x M_x))
-   (where x_new ,(variable-not-in (term (x y M))
+   (where x_new ,(variable-not-in (term (x y M M_x))
                                   (term y)))]
   [(subst (M N) x M_x)
    ((subst M x M_x) (subst N x M_x))]
@@ -596,6 +596,10 @@ http://en.wikipedia.org/wiki/Topological_sorting#Algorithms
   (test-equal (consistent-with? (term (subst ((λ y x) x) x (λ q y)))
                                 (term ((λ y2 (λ q y)) (λ q y))))
               #t)
+  (test-equal (term (subst (λ b2 c1) c1 b1))
+              (term (λ b3 b1)))
+  (test-equal (type-check (term (let ([a 0]) ((λ b (let ([c b]) (λ b c))) a))))
+              (term (α2-3 → int)))
   (test-equal (consistent-with? (term (subst (λ z (λ z1 z)) q 1))
                                 (term (λ z (λ z1 z))))
               #t)
