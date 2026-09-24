@@ -91,7 +91,12 @@
              (unless (not-failed? res) (fail (unif-fail)))
              res))]
         [`(variable-not-in ,not-in-p ,sym)
-         (variable-not-in (recur not-in-p) sym)]
+         ;; `sym` is normally a literal prefix, but a generator that
+         ;; links variables can leave a name bound to one there.
+         (define prefix (if (symbol? sym) sym (recur sym)))
+         (if (symbol? prefix)
+             (variable-not-in (recur not-in-p) prefix)
+             (unif-fail))]
         [_
          (make-term p lang)])))
   (and/fail 
